@@ -1056,20 +1056,7 @@ impl State {
         let Some(path) = self.docs[i].path.clone() else {
             return self.save_as_index(i);
         };
-        let text = self.docs[i].markdown();
-        let meta = self.docs[i].meta.clone();
-        match crate::export::write_document(&path, &text, &meta.encoding, meta.bom, &meta.eol) {
-            Ok(()) => {
-                self.docs[i].editor.mark_saved();
-                self.docs[i].dirty_override = false;
-                self.message = t(self.lang, "已保存").to_string();
-                true
-            }
-            Err(err) => {
-                self.message = format!("{}: {err}", t(self.lang, "保存失败"));
-                false
-            }
-        }
+        self.save_to_path(i, path)
     }
 
     pub fn save_as(&mut self) -> bool {
@@ -1086,12 +1073,18 @@ impl State {
         else {
             return false;
         };
-        let text = self.docs[i].markdown();
-        match std::fs::write(&path, text) {
+        self.save_to_path(i, path)
+    }
+
+    fn save_to_path(&mut self, i: usize, path: PathBuf) -> bool {
+        let doc = &mut self.docs[i];
+        let text = doc.markdown();
+        let meta = &doc.meta;
+        match crate::export::write_document(&path, &text, &meta.encoding, meta.bom, &meta.eol) {
             Ok(()) => {
-                self.docs[i].path = Some(path);
-                self.docs[i].editor.mark_saved();
-                self.docs[i].dirty_override = false;
+                doc.path = Some(path);
+                doc.editor.mark_saved();
+                doc.dirty_override = false;
                 self.message = t(self.lang, "已保存").to_string();
                 true
             }
@@ -2332,5 +2325,125 @@ impl Component for DocLite {
             TASKBAR_ICON.store(true, std::sync::atomic::Ordering::Relaxed);
         }
         crate::ui::root(state)
+    }
+}
+
+#[cfg(test)]
+mod save_tests {
+    use super::*;
+    use std::fs;
+
+    fn test_dir(case: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("doclite-save-{}-{case}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        dir
+    }
+
+    fn assert_format(doc: &Doc, encoding: &str, bom: bool, eol: &str) {
+        assert_eq!(doc.meta.encoding, encoding);
+        assert_eq!(doc.meta.bom, bom);
+        assert_eq!(doc.meta.eol, eol);
+    }
+
+    fn round_trip(encoding: &str, bom: bool, eol: &str, expected: &[u8]) {
+        let dir = test_dir(&format!("{encoding}-{bom}-{eol}"));
+        let source = dir.join("source.md");
+        let copy = dir.join("copy.md");
+        crate::export::write_document(&source, "# 原文\n", encoding, bom, eol).unwrap();
+        let original = fs::read(&source).unwrap();
+        let mut state = DocLite.init();
+        state.open_path(source.clone());
+        assert_eq!(state.doc().markdown(), "# 原文\n");
+        assert_format(state.doc(), encoding, bom, eol);
+        state.write_replaced("# 文档\n".into());
+        assert!(state.doc().is_dirty());
+
+        // Supply the path selected by Save As, then save again before reopening.
+        assert!(state.save_to_path(state.active, copy.clone()));
+        assert_eq!(state.doc().path.as_ref(), Some(&copy));
+        assert!(!state.doc().is_dirty());
+        assert_format(state.doc(), encoding, bom, eol);
+        assert_eq!(fs::read(&copy).unwrap(), expected);
+        assert!(state.save());
+        assert_eq!(fs::read(&copy).unwrap(), expected);
+        assert_eq!(fs::read(&source).unwrap(), original);
+
+        state.close_now(state.active);
+        state.open_path(copy.clone());
+        assert_eq!(state.doc().path.as_ref(), Some(&copy));
+        assert_eq!(state.doc().markdown(), "# 文档\n");
+        assert_format(state.doc(), encoding, bom, eol);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn save_as_preserves_utf16le_bom_and_crlf() {
+        round_trip(
+            "utf-16le",
+            true,
+            "CRLF",
+            b"\xff\xfe#\0 \0\x87\x65\x63\x68\r\0\n\0",
+        );
+    }
+
+    #[test]
+    fn save_as_preserves_utf8_bom_and_line_endings() {
+        round_trip(
+            "utf-8",
+            true,
+            "LF",
+            b"\xef\xbb\xbf# \xe6\x96\x87\xe6\xa1\xa3\n",
+        );
+        round_trip("utf-8", false, "CRLF", "# 文档\r\n".as_bytes());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn save_as_preserves_gb18030_and_crlf() {
+        round_trip("gb18030", false, "CRLF", b"# \xce\xc4\xb5\xb5\r\n");
+    }
+
+    #[test]
+    fn first_save_uses_utf8_without_bom_and_lf() {
+        let dir = test_dir("untitled");
+        let path = dir.join("new.md");
+        let mut state = DocLite.init();
+        state.new_blank();
+        state.write_replaced("# 文档\n".into());
+        assert!(state.doc().path.is_none());
+        assert!(state.save_to_path(state.active, path.clone()));
+        assert_eq!(state.doc().path.as_ref(), Some(&path));
+        assert!(!state.doc().is_dirty());
+        assert_eq!(fs::read(&path).unwrap(), "# 文档\n".as_bytes());
+        assert!(state.save());
+        assert_eq!(fs::read(&path).unwrap(), "# 文档\n".as_bytes());
+        state.close_now(state.active);
+        state.open_path(path);
+        assert_format(state.doc(), "utf-8", false, "LF");
+        assert_eq!(state.doc().markdown(), "# 文档\n");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn failed_save_as_keeps_path_format_and_unsaved_edits() {
+        let dir = test_dir("failure");
+        let source = dir.join("source.md");
+        let original = b"\xef\xbb\xbf# Test\r\n";
+        fs::write(&source, original).unwrap();
+        let mut state = DocLite.init();
+        state.open_path(source.clone());
+        state
+            .doc_mut()
+            .editor
+            .execute(frust_markdown_editor::Command::InsertText("x".into()));
+        assert!(state.doc().is_dirty());
+        let edits = state.doc().markdown();
+        assert!(!state.save_to_path(state.active, dir.join("missing/copy.md")));
+        assert_eq!(state.doc().path.as_ref(), Some(&source));
+        assert_format(state.doc(), "utf-8", true, "CRLF");
+        assert!(state.doc().is_dirty());
+        assert_eq!(state.doc().markdown(), edits);
+        assert_eq!(fs::read(&source).unwrap(), original);
+        fs::remove_dir_all(dir).unwrap();
     }
 }
