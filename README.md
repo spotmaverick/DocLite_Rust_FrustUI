@@ -2,7 +2,7 @@
 
 DocLite 是一款面向 Windows 的 **Rust 原生 Markdown 桌面编辑器**：以 Markdown 为源文件，提供接近 Word / WPS 的浏览、排版、绘图、打印与导出体验。
 
-项目界面与交互对标 Electron + ProseMirror 版 DocLite 0.47，原版代码库见 [github.com/spotmaverick/DocLite](https://github.com/spotmaverick/DocLite)。当前仓库已迁移到 **FrustUI** 原生实现，版本号后缀 `f` 表示 FrustUI 架构；当前版本为 `0.54.4-f`。
+项目界面与交互对标 Electron + ProseMirror 版 DocLite 0.47，原版代码库见 [github.com/spotmaverick/DocLite](https://github.com/spotmaverick/DocLite)。当前仓库已迁移到 **FrustUI** 原生实现，版本号后缀 `f` 表示 FrustUI 架构；当前版本为 `0.55.0-f`。
 <img width="1920" height="1007" alt="image" src="https://github.com/user-attachments/assets/9d65159c-cb80-4834-a8df-ece1c184bb73" />
 
 ## 功能特性
