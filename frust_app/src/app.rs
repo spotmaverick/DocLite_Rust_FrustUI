@@ -50,7 +50,7 @@ pub enum CompareSide {
     Render,
 }
 
-pub const APP_VERSION: &str = "0.55.0-f";
+pub const APP_VERSION: &str = "0.55.1-f";
 
 pub const SAMPLE_DOC: &str = r#"
 # 欢迎使用小文 Doc Lite
@@ -2323,6 +2323,16 @@ impl Component for DocLite {
             && crate::win::install_taskbar_icon()
         {
             TASKBAR_ICON.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        // Subclass the main window once it exists so `WM_SETCURSOR` can show
+        // native diagonal resize cursors at the corners (Frust only models
+        // horizontal/vertical resize). Retry until the window is enumerable.
+        static RESIZE_CURSOR_HOOK: std::sync::atomic::AtomicBool =
+            std::sync::atomic::AtomicBool::new(false);
+        if !RESIZE_CURSOR_HOOK.load(std::sync::atomic::Ordering::Relaxed)
+            && crate::win::install_resize_cursor_handler()
+        {
+            RESIZE_CURSOR_HOOK.store(true, std::sync::atomic::Ordering::Relaxed);
         }
         crate::ui::root(state)
     }

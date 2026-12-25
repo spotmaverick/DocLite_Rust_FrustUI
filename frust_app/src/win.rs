@@ -2,11 +2,29 @@
 //! * the logical client size of our own window (used by the pane dividers to
 //!   turn pointer deltas into a split ratio);
 //! * the `HTML Format` (CF_HTML) payload of the clipboard, for the
-//!   "keep formatting" paste mode.
+//!   "keep formatting" paste mode;
+//! * native window-edge resize cursors (including the diagonal corner shapes
+//!   missing from Frust's cursor set).
+
+/// Resize-cursor shape requested by the window-edge hit-test layer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ResizeCursor {
+    None,
+    /// ↖ ↘ diagonal (NW / SE corners).
+    Nwse,
+    /// ↗ ↙ diagonal (NE / SW corners).
+    Nesw,
+    /// ↔ horizontal resize (west / east edges).
+    We,
+    /// ↕ vertical resize (north / south edges).
+    Ns,
+}
 
 #[cfg(windows)]
 mod imp {
+    use super::ResizeCursor;
     use std::ffi::c_void;
+    use std::sync::atomic::{AtomicIsize, AtomicU8, Ordering};
 
     type Hwnd = isize;
     type Handle = isize;
@@ -19,6 +37,19 @@ mod imp {
         right: i32,
         bottom: i32,
     }
+
+    /// Native resize-cursor shape currently requested by the window-edge
+    /// resize layer. 0 means "not over a resize border".
+    static RESIZE_CURSOR: AtomicU8 = AtomicU8::new(0);
+    /// Previous window procedure saved when we subclass the window for
+    /// `WM_SETCURSOR` interception.
+    static ORIGINAL_WNDPROC: AtomicIsize = AtomicIsize::new(0);
+
+    const IDC_SIZENWSE: usize = 32642;
+    const IDC_SIZENESW: usize = 32643;
+    const IDC_SIZEWE: usize = 32644;
+    const IDC_SIZENS: usize = 32645;
+    const IDC_ARROW: usize = 32512;
 
     unsafe extern "system" {
         fn GetCurrentProcessId() -> u32;
@@ -46,6 +77,10 @@ mod imp {
         ) -> Handle;
         fn SendMessageW(hwnd: Hwnd, msg: u32, wparam: usize, lparam: isize) -> isize;
         fn SetClassLongPtrW(hwnd: Hwnd, index: i32, value: isize) -> isize;
+        fn LoadCursorW(instance: isize, name: *const u16) -> Handle;
+        fn SetCursor(cursor: Handle) -> Handle;
+        fn SetWindowLongPtrW(hwnd: Hwnd, index: i32, value: isize) -> isize;
+        fn CallWindowProcW(proc: isize, hwnd: Hwnd, msg: u32, wparam: usize, lparam: isize) -> isize;
     }
 
     /// Find the app's real top-level window. `EnumWindows` also visits
@@ -210,15 +245,112 @@ mod imp {
             None
         }
     }
+
+    fn resize_cursor_id(code: u8) -> Option<usize> {
+        match code {
+            1 => Some(IDC_SIZENWSE),
+            2 => Some(IDC_SIZENESW),
+            3 => Some(IDC_SIZEWE),
+            4 => Some(IDC_SIZENS),
+            _ => None,
+        }
+    }
+
+    fn load_system_cursor(id: usize) -> Handle {
+        unsafe { LoadCursorW(0, id as *const u16) }
+    }
+
+    unsafe extern "system" fn resize_cursor_proc(
+        hwnd: Hwnd,
+        msg: u32,
+        wparam: usize,
+        lparam: isize,
+    ) -> isize {
+        const WM_SETCURSOR: u32 = 0x0020;
+        const WM_MOUSELEAVE: u32 = 0x02A3;
+        const HTCLIENT: i32 = 1;
+        if msg == WM_MOUSELEAVE {
+            RESIZE_CURSOR.store(0, Ordering::Relaxed);
+        } else if msg == WM_SETCURSOR
+            && ((lparam as u32) & 0xFFFF) as i32 == HTCLIENT
+        {
+            let code = RESIZE_CURSOR.load(Ordering::Relaxed);
+            if let Some(id) = resize_cursor_id(code) {
+                let cursor = load_system_cursor(id);
+                if cursor != 0 {
+                    unsafe { SetCursor(cursor) };
+                    return 0;
+                }
+            }
+        }
+        let old = ORIGINAL_WNDPROC.load(Ordering::Relaxed);
+        if old == 0 {
+            return 0;
+        }
+        unsafe { CallWindowProcW(old, hwnd, msg, wparam, lparam) }
+    }
+
+    /// Intercept `WM_SETCURSOR` so the custom resize layer can show native
+    /// diagonal (`IDC_SIZENWSE` / `IDC_SIZENESW`) cursors at the window
+    /// corners; Frust's cursor vocabulary only carries the two orthogonal
+    /// resize shapes.
+    pub fn install_resize_cursor_handler() -> bool {
+        if ORIGINAL_WNDPROC.load(Ordering::Relaxed) != 0 {
+            return true;
+        }
+        let Some(hwnd) = main_window() else {
+            return false;
+        };
+        const GWLP_WNDPROC: i32 = -4;
+        let new_proc = resize_cursor_proc as usize as isize;
+        let old = unsafe { SetWindowLongPtrW(hwnd, GWLP_WNDPROC, new_proc) };
+        if old == 0 {
+            return false;
+        }
+        ORIGINAL_WNDPROC.store(old, Ordering::Relaxed);
+        true
+    }
+
+    /// Tell the cursor handler (and apply immediately) which resize shape the
+    /// pointer is over.
+    pub fn set_resize_cursor(cursor: ResizeCursor) {
+        let code = match cursor {
+            ResizeCursor::None => 0,
+            ResizeCursor::Nwse => 1,
+            ResizeCursor::Nesw => 2,
+            ResizeCursor::We => 3,
+            ResizeCursor::Ns => 4,
+        };
+        let previous = RESIZE_CURSOR.swap(code, Ordering::Relaxed);
+        if previous == code {
+            return;
+        }
+        let id = if code == 0 { IDC_ARROW } else { resize_cursor_id(code).unwrap_or(IDC_ARROW) };
+        let handle = load_system_cursor(id);
+        if handle != 0 {
+            unsafe { SetCursor(handle) };
+        }
+    }
 }
 
 #[cfg(windows)]
-pub use imp::{client_logical_size, clipboard_html, install_taskbar_icon};
+pub use imp::{
+    client_logical_size, clipboard_html, install_resize_cursor_handler, install_taskbar_icon,
+    set_resize_cursor,
+};
 
 #[cfg(not(windows))]
 pub fn install_taskbar_icon() -> bool {
     false
 }
+
+#[cfg(not(windows))]
+pub fn install_resize_cursor_handler() -> bool {
+    false
+}
+
+#[cfg(not(windows))]
+pub fn set_resize_cursor(_cursor: ResizeCursor) {}
 
 #[cfg(not(windows))]
 pub fn client_logical_size() -> Option<(f32, f32)> {

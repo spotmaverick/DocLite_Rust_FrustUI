@@ -226,11 +226,14 @@ impl WindowResizeWidget {
         }
     }
 
-    fn cursor_for(edge: frust::ResizeEdge) -> CursorIcon {
+    fn resize_cursor(edge: frust::ResizeEdge) -> crate::win::ResizeCursor {
+        use crate::win::ResizeCursor;
         use frust::ResizeEdge;
         match edge {
-            ResizeEdge::North | ResizeEdge::South => CursorIcon::RowResize,
-            _ => CursorIcon::ColResize,
+            ResizeEdge::NorthWest | ResizeEdge::SouthEast => ResizeCursor::Nwse,
+            ResizeEdge::NorthEast | ResizeEdge::SouthWest => ResizeCursor::Nesw,
+            ResizeEdge::West | ResizeEdge::East => ResizeCursor::We,
+            ResizeEdge::North | ResizeEdge::South => ResizeCursor::Ns,
         }
     }
 }
@@ -289,10 +292,27 @@ impl frust::authoring::Widget for WindowResizeWidget {
         let edge = self.edge_at(pe.position.x, pe.position.y);
         match pe.phase {
             PointerPhase::Move => {
-                if let Some(edge) = edge {
-                    ctx.set_cursor(Self::cursor_for(edge));
+                match edge {
+                    Some(edge) => {
+                        crate::win::set_resize_cursor(Self::resize_cursor(edge));
+                        #[cfg(not(windows))]
+                        {
+                            use frust::ResizeEdge;
+                            ctx.set_cursor(match edge {
+                                ResizeEdge::North | ResizeEdge::South => CursorIcon::RowResize,
+                                _ => CursorIcon::ColResize,
+                            });
+                        }
+                        // Keep the move from reaching the editor/scrollbar
+                        // underneath, so their hover cursors cannot overwrite
+                        // the native resize cursor we just selected.
+                        EventResult::Handled
+                    }
+                    None => {
+                        crate::win::set_resize_cursor(crate::win::ResizeCursor::None);
+                        EventResult::Ignored
+                    }
                 }
-                EventResult::Ignored
             }
             PointerPhase::Down if pe.button == PointerButton::Primary && edge.is_some() => {
                 push_window_command(WindowCommand::BeginResize(edge.unwrap()));
