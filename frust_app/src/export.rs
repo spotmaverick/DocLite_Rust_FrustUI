@@ -584,65 +584,115 @@ fn find_edge() -> Option<PathBuf> {
     None
 }
 
+// Browser jobs must never write directly to the user's existing PDF.
+// A private directory on the destination volume also makes the final rename
+// independent of the system temporary directory's drive.
+struct PdfWorkDir(PathBuf);
+
+impl PdfWorkDir {
+    fn new(parent: &Path) -> std::io::Result<Self> {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        loop {
+            let id = NEXT.fetch_add(1, Ordering::Relaxed);
+            let path = parent.join(format!(".doclite-pdf-{}-{stamp}-{id}", std::process::id()));
+            match fs::create_dir(&path) {
+                Ok(()) => return Ok(Self(path)),
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(err) => return Err(err),
+            }
+        }
+    }
+}
+
+impl Drop for PdfWorkDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+// A lightweight check for an apparently complete browser-generated PDF, not
+// a general PDF parser. Avoid reading the entire export just to check markers.
+fn pdf_has_end_markers(path: &Path) -> std::io::Result<bool> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut file = fs::File::open(path)?;
+    let len = file.metadata()?.len();
+    if len < 12 {
+        return Ok(false);
+    }
+    let mut header = [0; 5];
+    file.read_exact(&mut header)?;
+    if &header != b"%PDF-" {
+        return Ok(false);
+    }
+    let tail_len = len.min(1024) as usize;
+    file.seek(SeekFrom::End(-(tail_len as i64)))?;
+    let mut tail = vec![0; tail_len];
+    file.read_exact(&mut tail)?;
+    let end = tail.iter().rposition(|b| !b.is_ascii_whitespace());
+    Ok(end.is_some_and(|i| tail[..=i].ends_with(b"%%EOF")))
+}
+
 pub fn export_pdf(html: &str, pdf_path: &Path) -> Result<(), String> {
     let Some(browser) = find_edge() else {
         return Err("Microsoft Edge was not found".to_string());
     };
-    let stamp = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis())
-        .unwrap_or(0);
-    let html_path = std::env::temp_dir().join(format!("doclite-{stamp}.html"));
+    export_pdf_with(html, pdf_path, 40, |mode, profile, candidate, url| {
+        std::process::Command::new(&browser)
+            .args([mode, "--disable-gpu", "--no-pdf-header-footer", "--no-first-run", "--disable-extensions"])
+            .arg(format!("--user-data-dir={}", profile.display()))
+            .arg(format!("--print-to-pdf={}", candidate.display()))
+            .arg(url)
+            .spawn()
+            .and_then(|mut child| child.wait())
+    })
+}
+
+fn export_pdf_with(
+    html: &str,
+    pdf_path: &Path,
+    polls: usize,
+    mut run: impl FnMut(&str, &Path, &Path, &str) -> std::io::Result<std::process::ExitStatus>,
+) -> Result<(), String> {
+    let parent = pdf_path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    // Chromium needs an absolute output path even when the CLI target is relative.
+    let parent = std::path::absolute(parent).map_err(|e| e.to_string())?;
+    let staging = PdfWorkDir::new(&parent).map_err(|e| e.to_string())?;
+    let job = PdfWorkDir::new(&std::env::temp_dir()).map_err(|e| e.to_string())?;
+    let html_path = job.0.join("document.html");
     fs::write(&html_path, html).map_err(|e| e.to_string())?;
     let url = format!("file:///{}", html_path.to_string_lossy().replace('\\', "/"));
-    // A dedicated profile keeps the job away from a running Edge instance,
-    // which would otherwise swallow the command and never write the file.
-    let profile = std::env::temp_dir().join(format!("doclite-profile-{stamp}"));
-    let _ = fs::remove_file(pdf_path);
-    let mut errors: Vec<String> = Vec::new();
-    let mut done = false;
-    // Edge 158 ships a `--headless=new` that exits happily without printing, so
-    // fall back to the classic flag when the file is not produced.
-    for mode in ["--headless=new", "--headless"] {
-        let output = std::process::Command::new(&browser)
-            .args([
-                mode,
-                "--disable-gpu",
-                "--no-pdf-header-footer",
-                "--no-first-run",
-                "--disable-extensions",
-                &format!("--user-data-dir={}", profile.to_string_lossy()),
-                &format!("--print-to-pdf={}", pdf_path.to_string_lossy()),
-                &url,
-            ])
-            .spawn()
-            .and_then(|mut child| child.wait());
-        match output {
-            Ok(status) => {
-                // Edge's launcher can hand the job to a child browser process and
-                // return before the PDF lands, so give it a moment to appear.
-                for _ in 0..40 {
-                    if pdf_path.exists() {
-                        break;
+    let mut errors = Vec::new();
+
+    // Edge's launcher may exit before the PDF lands. The old headless mode
+    // remains a fallback, but must not reuse either the output or the profile.
+    for (i, mode) in ["--headless=new", "--headless"].into_iter().enumerate() {
+        let candidate = staging.0.join(format!("candidate-{i}.pdf"));
+        let profile = job.0.join(format!("profile-{i}"));
+        match run(mode, &profile, &candidate, &url) {
+            Ok(status) if status.success() => {
+                for attempt in 0..=polls {
+                    if pdf_has_end_markers(&candidate).unwrap_or(false) {
+                        // Same-volume rename replaces an existing destination on
+                        // Windows and Unix, or fails without first deleting it.
+                        return fs::rename(&candidate, pdf_path)
+                            .map_err(|e| format!("Could not replace PDF: {e}"));
                     }
-                    std::thread::sleep(std::time::Duration::from_millis(100));
+                    if attempt < polls {
+                        std::thread::sleep(std::time::Duration::from_millis(100));
+                    }
                 }
-                if pdf_path.exists() {
-                    done = true;
-                    break;
-                }
-                errors.push(format!("{mode}: exit {:?} no PDF written", status.code()));
+                errors.push(format!("{mode}: no complete PDF written"));
             }
+            Ok(status) => errors.push(format!("{mode}: exit {:?}", status.code())),
             Err(err) => errors.push(format!("{mode}: {err}")),
         }
     }
-    let _ = fs::remove_file(&html_path);
-    let _ = fs::remove_dir_all(&profile);
-    if done {
-        Ok(())
-    } else {
-        Err(errors.join("; "))
-    }
+    Err(errors.join("; "))
 }
 
 #[cfg(windows)]
@@ -973,6 +1023,148 @@ mod tests {
         assert!(rtf_text.starts_with(r"{\rtf1"));
     }
 
+    const OLD_PDF: &[u8] = b"%PDF-1.7\nprevious export\n%%EOF\n";
+    const NEW_PDF: &[u8] = b"%PDF-1.7\nnew export\n%%EOF\n";
+
+    fn pdf_status(code: u32) -> std::process::ExitStatus {
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::ExitStatusExt;
+            std::process::ExitStatus::from_raw((code << 8) as i32)
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::ExitStatusExt;
+            std::process::ExitStatus::from_raw(code)
+        }
+    }
+
+    #[test]
+    fn pdf_export_preserves_old_file_when_browser_cannot_start() {
+        let dir = PdfWorkDir::new(&std::env::temp_dir()).unwrap();
+        let target = dir.0.join("existing.pdf");
+        fs::write(&target, OLD_PDF).unwrap();
+        let result = export_pdf_with("<p>new</p>", &target, 0, |_, _, _, _| {
+            Err(std::io::Error::new(std::io::ErrorKind::NotFound, "browser missing"))
+        });
+        assert!(result.is_err());
+        assert_eq!(fs::read(&target).unwrap(), OLD_PDF);
+        assert_eq!(fs::read_dir(&dir.0).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn pdf_export_preserves_old_file_when_output_is_missing_or_incomplete() {
+        let dir = PdfWorkDir::new(&std::env::temp_dir()).unwrap();
+        let target = dir.0.join("existing.pdf");
+        fs::write(&target, OLD_PDF).unwrap();
+        for bytes in [None, Some(b"".as_slice()), Some(b"not a pdf"), Some(b"%PDF-1.7\npartial")] {
+            let result = export_pdf_with("<p>new</p>", &target, 0, |_, _, candidate, _| {
+                if let Some(bytes) = bytes {
+                    fs::write(candidate, bytes)?;
+                }
+                Ok(pdf_status(0))
+            });
+            assert!(result.is_err());
+            assert_eq!(fs::read(&target).unwrap(), OLD_PDF);
+            assert_eq!(fs::read_dir(&dir.0).unwrap().count(), 1);
+        }
+    }
+
+    #[test]
+    fn pdf_export_does_not_publish_output_from_failed_process() {
+        let dir = PdfWorkDir::new(&std::env::temp_dir()).unwrap();
+        let target = dir.0.join("existing.pdf");
+        fs::write(&target, OLD_PDF).unwrap();
+        let result = export_pdf_with("<p>new</p>", &target, 0, |_, _, candidate, _| {
+            fs::write(candidate, NEW_PDF)?;
+            Ok(pdf_status(1))
+        });
+        assert!(result.is_err());
+        assert_eq!(fs::read(&target).unwrap(), OLD_PDF);
+    }
+
+    #[test]
+    fn pdf_export_fallback_replaces_old_file_only_with_its_own_output() {
+        let dir = PdfWorkDir::new(&std::env::temp_dir()).unwrap();
+        let target = dir.0.join("报告 final.pdf");
+        fs::write(&target, OLD_PDF).unwrap();
+        let mut first = None;
+        export_pdf_with("<p>new</p>", &target, 0, |mode, profile, candidate, _| {
+            assert_eq!(fs::read(&target).unwrap(), OLD_PDF);
+            if mode == "--headless=new" {
+                fs::write(candidate, b"%PDF-1.7 partial")?;
+                first = Some((candidate.to_owned(), profile.to_owned()));
+            } else {
+                let (previous, previous_profile) = first.as_ref().unwrap();
+                assert_ne!(previous, candidate);
+                assert_ne!(previous_profile, profile);
+                fs::write(candidate, NEW_PDF)?;
+            }
+            Ok(pdf_status(0))
+        }).unwrap();
+        assert_eq!(fs::read(&target).unwrap(), NEW_PDF);
+        assert_eq!(fs::read_dir(&dir.0).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn pdf_export_does_not_accept_late_output_from_first_attempt() {
+        let dir = PdfWorkDir::new(&std::env::temp_dir()).unwrap();
+        let target = dir.0.join("existing.pdf");
+        fs::write(&target, OLD_PDF).unwrap();
+        let mut first = None;
+        let result = export_pdf_with("<p>new</p>", &target, 0, |mode, _, candidate, _| {
+            if mode == "--headless=new" {
+                first = Some(candidate.to_owned());
+            } else {
+                fs::write(first.as_ref().unwrap(), NEW_PDF)?;
+                assert!(!candidate.exists());
+            }
+            Ok(pdf_status(0))
+        });
+        assert!(result.is_err());
+        assert_eq!(fs::read(&target).unwrap(), OLD_PDF);
+        assert_eq!(fs::read_dir(&dir.0).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn pdf_export_creates_new_file_and_reports_failed_replacement() {
+        let dir = PdfWorkDir::new(&std::env::temp_dir()).unwrap();
+        let target = dir.0.join("new.pdf");
+        let run = |_: &str, _: &Path, candidate: &Path, _: &str| {
+            fs::write(candidate, NEW_PDF)?;
+            Ok(pdf_status(0))
+        };
+        export_pdf_with("<p>new</p>", &target, 0, run).unwrap();
+        assert_eq!(fs::read(&target).unwrap(), NEW_PDF);
+
+        let blocked = dir.0.join("blocked.pdf");
+        fs::create_dir(&blocked).unwrap();
+        fs::write(blocked.join("keep"), OLD_PDF).unwrap();
+        assert!(export_pdf_with("<p>new</p>", &blocked, 0, run).is_err());
+        assert_eq!(fs::read(blocked.join("keep")).unwrap(), OLD_PDF);
+        assert_eq!(fs::read_dir(&dir.0).unwrap().count(), 2);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn pdf_export_preserves_locked_target() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = PdfWorkDir::new(&std::env::temp_dir()).unwrap();
+        let target = dir.0.join("locked.pdf");
+        fs::write(&target, OLD_PDF).unwrap();
+        // Allow other readers, but deny delete/rename while the file is open.
+        let lock = fs::OpenOptions::new().read(true).share_mode(1).open(&target).unwrap();
+        let result = export_pdf_with("<p>new</p>", &target, 0, |_, _, candidate, _| {
+            fs::write(candidate, NEW_PDF)?;
+            Ok(pdf_status(0))
+        });
+        assert!(result.is_err());
+        drop(lock);
+        assert_eq!(fs::read(&target).unwrap(), OLD_PDF);
+        assert_eq!(fs::read_dir(&dir.0).unwrap().count(), 1);
+    }
+
+    #[cfg(windows)]
     #[test]
     fn pdf_via_edge_works() {
         let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/test-exports");
@@ -982,10 +1174,12 @@ mod tests {
         let html_path = dir.join("sample-pdf.html");
         std::fs::write(&html_path, html.as_bytes()).unwrap();
         let pdf_path = dir.join("sample.pdf");
+        fs::write(&pdf_path, OLD_PDF).unwrap();
         let result = export_pdf(&html, &pdf_path);
         assert!(result.is_ok(), "pdf export failed: {:?}", result);
         let len = std::fs::metadata(&pdf_path).map(|m| m.len()).unwrap_or(0);
         assert!(len > 1000, "pdf too small: {}", len);
+        assert!(pdf_has_end_markers(&pdf_path).unwrap());
     }
 
     #[test]

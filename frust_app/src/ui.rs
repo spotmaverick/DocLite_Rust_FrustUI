@@ -6638,7 +6638,7 @@ fn dialog_layer(state: &State, pal: &Palette, dialog: Dialog) -> AnyView<State> 
                     p.accent,
                 ),
                 dialog_text(t(lang, "轻量、专注、Word 风格的 Markdown 桌面编辑器").to_string(), 12.5, p.text),
-                dialog_text(format!("{}: {} / Wang Guan", t(lang, "作者"), t(lang, "王冠")), 12.5, p.text),
+                dialog_text(format!("{}: {}, {}", t(lang, "作者"), t(lang, "王冠"), t(lang, "张熠")), 12.5, p.text),
                 dialog_text(format!("© 2026 {}", t(lang, "保留作者署名权")), 12.0, p.muted),
                 dialog_text(
                     t(

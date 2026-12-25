@@ -300,8 +300,9 @@ fn en(zh: &str) -> Option<&'static str> {
         "轻量、专注、Word 风格的 Markdown 桌面编辑器" => {
             "A lightweight, focused, Word-style Markdown desktop editor"
         }
-        "作者" => "Author",
+        "作者" => "Authors",
         "王冠" => "Wang Guan",
+        "张熠" => "Zhang Yi",
         "说明" => "Description",
         "以 Markdown 为原文，提供接近 Word 的浏览、排版、绘图与打印体验。" => {
             "Markdown stays the source, with a browsing, layout, diagramming and printing experience close to Word."
