@@ -8,7 +8,7 @@
 
 use std::cell::RefCell;
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
@@ -499,6 +499,24 @@ impl State {
 
     pub fn doc_index_by_id(&self, id: u64) -> Option<usize> {
         self.docs.iter().position(|d| d.id == id)
+    }
+
+    fn doc_index_by_path(&self, path: &Path) -> Option<usize> {
+        // Exact matches also work when a file has been removed or is inaccessible.
+        let exact = self
+            .docs
+            .iter()
+            .position(|d| d.path.as_deref() == Some(path));
+        if exact.is_some() || self.docs.iter().all(|d| d.path.is_none()) {
+            return exact;
+        }
+
+        // Resolve aliases only for comparison. Keep the original path for display and saves.
+        let target = std::fs::canonicalize(path).ok()?;
+        self.docs.iter().enumerate().find_map(|(i, doc)| {
+            let open = std::fs::canonicalize(doc.path.as_ref()?).ok()?;
+            (open == target).then_some(i)
+        })
     }
 
     pub fn save_doc_id(&mut self, id: u64) -> bool {
@@ -1003,12 +1021,23 @@ impl State {
         else {
             return;
         };
+        self.open_paths(paths);
+    }
+
+    fn open_paths(&mut self, paths: Vec<PathBuf>) {
         for path in paths {
             self.open_path(path);
         }
     }
 
     pub fn open_path(&mut self, path: PathBuf) {
+        // Reuse the editor before reading from disk so a stale second tab
+        // cannot overwrite edits made in the first.
+        if let Some(i) = self.doc_index_by_path(&path) {
+            self.activate(i);
+            self.message = t(self.lang, "已打开").to_string();
+            return;
+        }
         let (info, text) = match crate::export::read_document(&path) {
             Ok(pair) => pair,
             Err(err) => {
@@ -2455,5 +2484,179 @@ mod save_tests {
         assert_eq!(state.doc().markdown(), edits);
         assert_eq!(fs::read(&source).unwrap(), original);
         fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod open_tests {
+    use super::*;
+    use frust_markdown_editor::Command;
+    use std::fs;
+
+    fn open_fixture(case: &str) -> (State, PathBuf, PathBuf) {
+        let dir = std::env::temp_dir().join(format!("doclite-open-{}-{case}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let path = dir.join("甲.md");
+        fs::write(&path, b"base\n").unwrap();
+        let mut state = DocLite.init();
+        state.open_path(path.clone());
+        assert_eq!(state.doc().path.as_ref(), Some(&path));
+        (state, dir, path)
+    }
+
+    fn assert_reopens_dirty_tab(state: &mut State, alias: PathBuf) {
+        let original = state.doc().path.clone().unwrap();
+        let id = state.doc().id;
+        state
+            .doc_mut()
+            .editor
+            .execute(Command::InsertText("draft-".into()));
+        state.open_path(alias);
+        assert_eq!(state.docs.len(), 1);
+        assert_eq!(state.doc().id, id);
+        assert_eq!(
+            state.doc().path.as_ref().unwrap().as_os_str(),
+            original.as_os_str()
+        );
+        assert_eq!(state.doc().markdown(), "draft-base\n");
+        assert!(state.doc().is_dirty());
+        assert!(state.doc().editor.can_undo());
+        assert_eq!(fs::read(&original).unwrap(), b"base\n");
+        assert!(state.save());
+        assert_eq!(fs::read(&original).unwrap(), b"draft-base\n");
+    }
+
+    #[test]
+    fn reopening_through_parent_directory_keeps_the_original_tab() {
+        let (mut state, dir, _) = open_fixture("parent");
+        fs::create_dir(dir.join("sub")).unwrap();
+        assert_reopens_dirty_tab(&mut state, dir.join("sub/.././甲.md"));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn reopening_with_different_case_reuses_the_tab_on_case_insensitive_volumes() {
+        let (mut state, dir, path) = open_fixture("case");
+        let alias = path.with_extension("MD");
+        if alias.try_exists().unwrap() {
+            assert_reopens_dirty_tab(&mut state, alias);
+        } else {
+            // On a case-sensitive volume the other spelling names a different file.
+            fs::write(&alias, b"other\n").unwrap();
+            state.open_path(alias);
+            assert_eq!(state.docs.len(), 2);
+            assert_eq!(state.doc().markdown(), "other\n");
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn missing_files_match_only_the_original_path() {
+        let (mut state, dir, path) = open_fixture("missing");
+        let id = state.doc().id;
+        state.write_replaced("unsaved\n".into());
+        fs::remove_file(&path).unwrap();
+        state.new_blank();
+        let blank = state.doc().id;
+        state.open_path(dir.join("another-missing.md"));
+        assert_eq!(state.doc().id, blank);
+        state.open_path(path.clone());
+        assert_eq!(state.doc().id, id);
+        assert!(state.doc().is_dirty());
+        assert_eq!(state.doc().markdown(), "unsaved\n");
+        assert!(!path.exists());
+        assert!(state.save());
+        assert_eq!(fs::read(&path).unwrap(), b"unsaved\n");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn reopening_a_clean_file_keeps_one_editor_for_both_saves() {
+        let (mut state, dir, path) = open_fixture("save");
+        let id = state.doc().id;
+        state.open_path(path.clone());
+        assert_eq!(state.docs.len(), 1);
+        assert_eq!(state.doc().id, id);
+
+        state
+            .doc_mut()
+            .editor
+            .execute(Command::InsertText("first-".into()));
+        assert!(state.save());
+        assert_eq!(fs::read(&path).unwrap(), b"first-base\n");
+        state.open_path(path.clone());
+        assert!(state.doc().editor.can_undo());
+        state
+            .doc_mut()
+            .editor
+            .execute(Command::InsertText("second-".into()));
+        assert!(state.save());
+        assert_eq!(fs::read(&path).unwrap(), b"first-second-base\n");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn reopening_activates_dirty_tab_without_confusing_same_name_in_another_directory() {
+        let (mut state, dir, path) = open_fixture("activate");
+        let id = state.doc().id;
+        state
+            .doc_mut()
+            .editor
+            .execute(Command::InsertText("draft-".into()));
+        let other = dir.join("other").join("甲.md");
+        fs::create_dir(dir.join("other")).unwrap();
+        fs::write(&other, b"other\n").unwrap();
+        state.open_path(other.clone());
+        assert_eq!(state.doc().path.as_ref(), Some(&other));
+        assert_eq!(state.doc().markdown(), "other\n");
+        state.set_doc_mode(DocMode::Reading);
+        state.click_doc_tab(state.active, true);
+        state.popup = Popup::File;
+
+        state.open_path(path.clone());
+        assert_eq!(state.docs.len(), 2);
+        assert_eq!(state.doc().id, id);
+        assert_eq!(state.doc().markdown(), "draft-base\n");
+        assert!(state.doc().is_dirty());
+        assert!(state.doc().editor.can_undo());
+        assert_eq!(state.doc().mode, DocMode::Reading);
+        assert!(state.doc().editor.is_read_only());
+        assert!(state.tab_selection.is_empty());
+        assert_eq!(state.popup, Popup::None);
+        assert_eq!(fs::read(&path).unwrap(), b"base\n");
+        assert_eq!(fs::read(&other).unwrap(), b"other\n");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn mixed_selection_keeps_unsaved_edits_and_opens_new_file_in_either_order() {
+        for reverse in [false, true] {
+            let (mut state, dir, a) = open_fixture(if reverse { "ba" } else { "ab" });
+            let id = state.doc().id;
+            state.write_replaced("draft\n".into());
+            let b = dir.join("乙.md");
+            fs::write(&b, b"new\n").unwrap();
+            let mut paths = vec![a.clone(), b.clone()];
+            if reverse {
+                paths.reverse();
+            }
+            state.open_paths(paths);
+
+            assert_eq!(state.docs.len(), 2);
+            let original = &state.docs[state.doc_index_by_id(id).unwrap()];
+            assert_eq!(original.path.as_ref(), Some(&a));
+            assert!(original.is_dirty());
+            assert_eq!(original.markdown(), "draft\n");
+            let new_doc = state
+                .docs
+                .iter()
+                .find(|doc| doc.path.as_ref() == Some(&b))
+                .unwrap();
+            assert_eq!(new_doc.markdown(), "new\n");
+            assert_eq!(fs::read(&a).unwrap(), b"base\n");
+            assert_eq!(fs::read(&b).unwrap(), b"new\n");
+            fs::remove_dir_all(dir).unwrap();
+        }
     }
 }
